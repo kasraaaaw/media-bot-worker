@@ -58,6 +58,9 @@ class UploadRequest(BaseModel):
     max_height: Optional[int] = None
     quality: Optional[str] = None
     format: Optional[str] = None
+    storage_chat_id: Optional[str] = None
+    source_url: Optional[str] = None
+    cache_sync_url: Optional[str] = None
 
 @app.get("/")
 async def root():
@@ -129,6 +132,65 @@ async def tg_bot_send_video(chat_id: int, file_path: str, caption: str, as_docum
                 res = await resp.json()
                 if not res.get("ok"):
                     raise RuntimeError(f"Telegram {method} failed: {res.get('description', resp.status)}")
+                msg = res.get("result") or {}
+                media_obj = msg.get(field) or msg.get("document") or msg.get("video") or {}
+                return {
+                    "message_id": msg.get("message_id"),
+                    "file_id": media_obj.get("file_id"),
+                    "method": method,
+                    "field": field,
+                }
+
+async def archive_to_storage_channel(storage_chat_id: str, uploaded_parts: list, title: str, source_url: str):
+    if not BOT_TOKEN or not storage_chat_id or not str(storage_chat_id).strip().startswith("-"):
+        return
+    target = str(storage_chat_id).strip()
+    total = len(uploaded_parts)
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
+        for idx, p in enumerate(uploaded_parts, start=1):
+            fid = p.get("file_id")
+            if not fid:
+                continue
+            method = p.get("method") or "sendVideo"
+            field = p.get("field") or ("document" if method == "sendDocument" else "video")
+            part_line = f" (بخش {idx} از {total})" if total > 1 else ""
+            cap = f"📁 [آرشیو رسانه]\nنام: {title}{part_line}\n"
+            if source_url:
+                cap += f"منبع: {source_url}"
+            try:
+                await session.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
+                    json={"chat_id": target, field: fid, "caption": cap.strip()[:1024]},
+                )
+            except Exception as exc:
+                logger.warning(f"Archive send failed: {exc}")
+
+async def sync_archive_cache(cache_sync_url: str, source_url: str, title: str, uploaded_parts: list):
+    if not cache_sync_url or not source_url or not uploaded_parts:
+        return
+    headers = {"Content-Type": "application/json"}
+    if AUTH_TOKEN:
+        headers["Authorization"] = f"Bearer {AUTH_TOKEN}"
+    payload = {
+        "source_url": source_url,
+        "title": title,
+        "parts": [
+            {
+                "fileId": p.get("file_id"),
+                "method": p.get("method") or "sendVideo",
+                "caption": p.get("caption") or "",
+            }
+            for p in uploaded_parts
+            if p.get("file_id")
+        ],
+    }
+    if not payload["parts"]:
+        return
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            await session.post(cache_sync_url, json=payload, headers=headers)
+    except Exception as exc:
+        logger.warning(f"Cache sync failed: {exc}")
 
 def split_mp4_for_bot_api(input_path: str, out_dir: str, max_mb: float = 44.0):
     size_bytes = os.path.getsize(input_path)
@@ -216,20 +278,36 @@ async def process_and_upload(req: UploadRequest):
                 return
 
             caption = req.caption or f"🎬 {detected_title}"
+            uploaded_parts = []
             if has_mtproto:
-                await client.send_file(
+                sent_msg = await client.send_file(
                     req.chat_id,
                     downloaded_file,
                     caption=caption,
                     force_document=req.as_document,
                     supports_streaming=True
                 )
+                if req.storage_chat_id and str(req.storage_chat_id).strip().startswith("-"):
+                    try:
+                        await client.send_file(
+                            int(str(req.storage_chat_id).strip()),
+                            sent_msg.media,
+                            caption=f"📁 [آرشیو رسانه]\nنام: {detected_title}\nمنبع: {req.source_url or req.url}"[:1024],
+                        )
+                    except Exception as arch_exc:
+                        logger.warning(f"MTProto archive failed: {arch_exc}")
             else:
                 parts = await loop.run_in_executor(None, split_mp4_for_bot_api, downloaded_file, tmpdir)
                 total = len(parts)
                 for idx, part_path in enumerate(parts, start=1):
                     part_cap = f"{caption}\n📦 بخش {idx} از {total}" if total > 1 else caption
-                    await tg_bot_send_video(req.chat_id, part_path, part_cap, as_document=bool(req.as_document))
+                    up_info = await tg_bot_send_video(req.chat_id, part_path, part_cap, as_document=bool(req.as_document))
+                    up_info["caption"] = part_cap
+                    uploaded_parts.append(up_info)
+                if req.storage_chat_id:
+                    await archive_to_storage_channel(req.storage_chat_id, uploaded_parts, detected_title or req.title or "Video", req.source_url or "")
+                if req.cache_sync_url and req.source_url:
+                    await sync_archive_cache(req.cache_sync_url, req.source_url, detected_title or req.title or "Video", uploaded_parts)
             logger.info(f"Successfully uploaded {downloaded_file} to {req.chat_id}")
         except Exception as e:
             logger.error(f"Error during download/upload: {e}")
