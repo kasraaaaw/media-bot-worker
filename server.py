@@ -111,6 +111,7 @@ def resolve_ig_via_api(url: str, raw_cookie: Optional[str]) -> Optional[dict]:
                 if r.ok:
                     j = r.json()
                     items = j.get("items") or []
+                    diag.append(f"keys:{list(j.keys())[:5]}")
                     if items:
                         res = extract_item(items[0])
                         if res:
@@ -147,6 +148,18 @@ def resolve_ig_via_api(url: str, raw_cookie: Optional[str]) -> Optional[dict]:
                                     return res
             except Exception:
                 diag.append(f"p_{label}:exc")
+    for aj in ["https://saveig.app/api/ajaxSearch", "https://v3.saveig.app/api/ajaxSearch", "https://snapinsta.app/api/ajaxSearch"]:
+        try:
+            sr = requests.post(aj, data={"q": url, "t": "media", "lang": "en"}, headers={"User-Agent": web_ua, "X-Requested-With": "XMLHttpRequest", "Referer": "https://saveig.app/"}, timeout=6)
+            diag.append(f"sv:{sr.status_code}")
+            if sr.ok:
+                sd = sr.json() or {}
+                hs = str(sd.get("data") or "")
+                vm = re.search(r"href=['"](https?://[^'"]+\.mp4[^'"]*)['"]", hs, re.I)
+                if vm:
+                    return {"ok": True, "url": vm.group(1).replace("&amp;", "&"), "title": "Instagram Video", "is_video": True}
+        except Exception:
+            diag.append("sv:exc")
     return {"ok": False, "diag": "|".join(diag)}
 
 class ResolveRequest(BaseModel):
