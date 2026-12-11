@@ -74,6 +74,81 @@ def write_ig_cookiefile(raw_cookie: Optional[str], out_dir: str) -> Optional[str
         f.write("\n".join(lines) + "\n")
     return cookie_path
 
+def resolve_ig_via_api(url: str, raw_cookie: Optional[str]) -> Optional[dict]:
+    cookie_str = (raw_cookie or os.environ.get("IG_COOKIE", "") or "").strip()
+    csrf = "missing"
+    m_csrf = re.search(r"csrftoken=([^;\s]+)", cookie_str)
+    if m_csrf:
+        csrf = m_csrf.group(1)
+    m_story = re.search(r"instagram\.com/stories/([A-Za-z0-9_.]+)(?:/(\d+))?", url, re.I)
+    story_user = m_story.group(1) if m_story and m_story.group(1).lower() != "highlights" else None
+    story_id = m_story.group(2) if m_story and m_story.group(2) else None
+    web_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    mob_ua = "Instagram 315.0.0.33.109 Android (33/13; 420dpi; 1080x2400; samsung; SM-G998B; o1s; exynos2100)"
+    diag = []
+
+    def extract_item(item: dict):
+        if not isinstance(item, dict):
+            return None
+        title = str((item.get("caption") or {}).get("text") or "Instagram Media")[:60]
+        v = (item.get("video_versions") or [{}])[0].get("url") or item.get("video_url")
+        if v:
+            return {"ok": True, "url": v, "title": title, "is_video": True}
+        img = ((item.get("image_versions2") or {}).get("candidates") or [{}])[0].get("url") or item.get("display_url")
+        if img:
+            return {"ok": True, "url": img, "title": title, "is_video": False}
+        return None
+
+    if story_id:
+        for label, ck in ([("ck", cookie_str)] if cookie_str else []) + [("anon", "")]:
+            hdrs = {"User-Agent": mob_ua, "X-IG-App-ID": "936619743392459", "Accept": "*/*"}
+            if ck:
+                hdrs["Cookie"] = ck
+                hdrs["X-CSRFToken"] = csrf
+            try:
+                r = requests.get(f"https://i.instagram.com/api/v1/media/{story_id}/info/", headers=hdrs, timeout=6)
+                diag.append(f"m_{label}:{r.status_code}")
+                if r.ok:
+                    j = r.json()
+                    items = j.get("items") or []
+                    if items:
+                        res = extract_item(items[0])
+                        if res:
+                            return res
+            except Exception as e:
+                diag.append(f"m_{label}:exc")
+
+    if story_user:
+        for label, ck in ([("ck", cookie_str)] if cookie_str else []) + [("anon", "")]:
+            hdrs = {
+                "User-Agent": web_ua,
+                "X-IG-App-ID": "936619743392459",
+                "X-Requested-With": "XMLHttpRequest",
+                "Referer": f"https://www.instagram.com/{story_user}/",
+            }
+            if ck:
+                hdrs["Cookie"] = ck
+                hdrs["X-CSRFToken"] = csrf
+            try:
+                pr = requests.get(f"https://i.instagram.com/api/v1/users/web_profile_info/?username={story_user}", headers=hdrs, timeout=6)
+                diag.append(f"p_{label}:{pr.status_code}")
+                if pr.ok:
+                    uid = str((((pr.json() or {}).get("data") or {}).get("user") or {}).get("id") or "")
+                    if uid:
+                        tr = requests.get(f"https://i.instagram.com/api/v1/feed/reels_media/?reel_ids={uid}", headers=hdrs, timeout=6)
+                        diag.append(f"t_{label}:{tr.status_code}")
+                        if tr.ok:
+                            tj = tr.json() or {}
+                            items = ((tj.get("reels") or {}).get(uid) or {}).get("items") or ((tj.get("reels_media") or [{}])[0].get("items")) or []
+                            if items:
+                                chosen = next((it for it in items if str(it.get("pk") or "") == str(story_id) or str(it.get("id") or "").split("_")[0] == str(story_id)), items[0]) if story_id else items[0]
+                                res = extract_item(chosen)
+                                if res:
+                                    return res
+            except Exception:
+                diag.append(f"p_{label}:exc")
+    return {"ok": False, "diag": "|".join(diag)}
+
 class ResolveRequest(BaseModel):
     url: str
     ig_cookie: Optional[str] = None
@@ -380,6 +455,13 @@ async def resolve_media(
     loop = asyncio.get_event_loop()
 
     def _extract():
+        api_diag = ""
+        if "instagram.com" in req.url.lower():
+            api_res = resolve_ig_via_api(req.url, req.ig_cookie)
+            if api_res and api_res.get("ok") and api_res.get("url"):
+                return api_res
+            if api_res and api_res.get("diag"):
+                api_diag = api_res["diag"]
         with tempfile.TemporaryDirectory() as tmpdir:
             ydl_opts = {
                 "quiet": True,
@@ -391,39 +473,39 @@ async def resolve_media(
                 ck = write_ig_cookiefile(req.ig_cookie, tmpdir)
                 if ck:
                     ydl_opts["cookiefile"] = ck
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(req.url, download=False)
-                if isinstance(info, dict) and info.get("entries"):
-                    entries = [e for e in info["entries"] if isinstance(e, dict)]
-                    m_id = re.search(r"/stories/[^/]+/(\d+)", req.url)
-                    chosen = None
-                    if m_id and entries:
-                        for e in entries:
-                            if str(e.get("id", "")).split("_")[0] == m_id.group(1):
-                                chosen = e
-                                break
-                    info = chosen or (entries[0] if entries else info)
-                if not isinstance(info, dict):
-                    return {"ok": False, "error": "NO_INFO"}
-                direct_url = info.get("url")
-                formats = info.get("formats") or []
-                if not direct_url and formats:
-                    mp4s = [f for f in formats if f.get("url") and f.get("ext") == "mp4" and f.get("vcodec") != "none"]
-                    chosen_fmt = mp4s[-1] if mp4s else next((f for f in reversed(formats) if f.get("url")), None)
-                    if chosen_fmt:
-                        direct_url = chosen_fmt.get("url")
-                if not direct_url:
-                    return {"ok": False, "error": "NO_DIRECT_URL"}
-                ext = str(info.get("ext") or "").lower()
-                is_video = ext not in ("jpg", "jpeg", "png", "webp")
-                return {
-                    "ok": True,
-                    "url": direct_url,
-                    "title": str(info.get("title") or "Instagram Media")[:60],
-                    "is_video": is_video,
-                }
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(req.url, download=False)
+                    if isinstance(info, dict) and info.get("entries"):
+                        entries = [e for e in info["entries"] if isinstance(e, dict)]
+                        m_id = re.search(r"/stories/[^/]+/(\d+)", req.url)
+                        chosen = None
+                        if m_id and entries:
+                            for e in entries:
+                                if str(e.get("id", "")).split("_")[0] == m_id.group(1):
+                                    chosen = e
+                                    break
+                        info = chosen or (entries[0] if entries else info)
+                    if not isinstance(info, dict):
+                        return {"ok": False, "error": f"NO_INFO ({api_diag})"}
+                    direct_url = info.get("url")
+                    formats = info.get("formats") or []
+                    if not direct_url and formats:
+                        mp4s = [f for f in formats if f.get("url") and f.get("ext") == "mp4" and f.get("vcodec") != "none"]
+                        chosen_fmt = mp4s[-1] if mp4s else next((f for f in reversed(formats) if f.get("url")), None)
+                        if chosen_fmt:
+                            direct_url = chosen_fmt.get("url")
+                    if not direct_url:
+                        return {"ok": False, "error": f"NO_DIRECT_URL ({api_diag})"}
+                    ext = str(info.get("ext") or "").lower()
+                    is_video = ext not in ("jpg", "jpeg", "png", "webp")
+                    return {
+                        "ok": True,
+                        "url": direct_url,
+                        "title": str(info.get("title") or "Instagram Media")[:60],
+                        "is_video": is_video,
+                    }
+            except Exception as ydl_exc:
+                return {"ok": False, "error": f"{api_diag} | {str(ydl_exc)[:160]}"}
 
-    try:
-        return await loop.run_in_executor(None, _extract)
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)[:200]}
+    return await loop.run_in_executor(None, _extract)
