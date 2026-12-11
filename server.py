@@ -522,3 +522,210 @@ async def resolve_media(
                 return {"ok": False, "error": f"{api_diag} | {str(ydl_exc)[:160]}"}
 
     return await loop.run_in_executor(None, _extract)
+
+
+class AnalyzePdfRequest(BaseModel):
+    file_base64: Optional[str] = None
+    text_content: Optional[str] = None
+    filename: str = "document.pdf"
+    max_chars: int = 24000
+
+
+class CodeExecRequest(BaseModel):
+    code: str
+    file_base64: Optional[str] = None
+    filename: Optional[str] = None
+    timeout_sec: int = 10
+
+
+FORBIDDEN_CODE_PATTERNS = (
+    "os.environ",
+    "os.getenv",
+    "subprocess",
+    "socket",
+    "shutil.rmtree",
+    "__import__",
+    "pty.spawn",
+    "ctypes",
+)
+
+
+@app.post("/tools/analyze_pdf")
+async def analyze_pdf_tool(
+    req: AnalyzePdfRequest,
+    authorization: Optional[str] = Header(None)
+):
+    import base64
+    import io
+
+    verify_token(authorization)
+    max_chars = max(500, min(int(req.max_chars or 24000), 50000))
+
+    if req.text_content is not None:
+        raw_text = str(req.text_content)
+        truncated = len(raw_text) > max_chars
+        return {
+            "ok": True,
+            "filename": req.filename,
+            "pages": 1,
+            "char_count": min(len(raw_text), max_chars),
+            "truncated": truncated,
+            "text": raw_text[:max_chars],
+        }
+
+    if not req.file_base64:
+        raise HTTPException(status_code=400, detail="Missing file_base64 or text_content")
+
+    try:
+        raw_bytes = base64.b64decode(req.file_base64)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid base64 payload: {exc}")
+
+    is_pdf = req.filename.lower().endswith(".pdf") or raw_bytes[:5] == b"%PDF-"
+    if not is_pdf:
+        decoded = raw_bytes.decode("utf-8", errors="replace")
+        truncated = len(decoded) > max_chars
+        return {
+            "ok": True,
+            "filename": req.filename,
+            "pages": 1,
+            "char_count": min(len(decoded), max_chars),
+            "truncated": truncated,
+            "text": decoded[:max_chars],
+        }
+
+    extracted_pages = []
+    page_count = 0
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(raw_bytes))
+        page_count = len(reader.pages)
+        total_len = 0
+        for idx, page in enumerate(reader.pages, start=1):
+            page_txt = (page.extract_text() or "").strip()
+            if page_txt:
+                chunk = f"--- Page {idx} ---\n{page_txt}"
+                extracted_pages.append(chunk)
+                total_len += len(chunk)
+                if total_len >= max_chars:
+                    break
+    except ImportError:
+        try:
+            import fitz
+            doc = fitz.open(stream=raw_bytes, filetype="pdf")
+            page_count = len(doc)
+            total_len = 0
+            for idx, page in enumerate(doc, start=1):
+                page_txt = (page.get_text() or "").strip()
+                if page_txt:
+                    chunk = f"--- Page {idx} ---\n{page_txt}"
+                    extracted_pages.append(chunk)
+                    total_len += len(chunk)
+                    if total_len >= max_chars:
+                        break
+        except ImportError:
+            raise HTTPException(status_code=500, detail="Neither pypdf nor pymupdf is installed")
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"PDF extraction failed: {exc}")
+
+    full_text = "\n\n".join(extracted_pages)
+    truncated = len(full_text) > max_chars
+    return {
+        "ok": True,
+        "filename": req.filename,
+        "pages": page_count,
+        "char_count": min(len(full_text), max_chars),
+        "truncated": truncated,
+        "text": full_text[:max_chars],
+    }
+
+
+@app.post("/tools/code_exec")
+async def code_exec_tool(
+    req: CodeExecRequest,
+    authorization: Optional[str] = Header(None)
+):
+    import base64
+    import subprocess
+    import sys
+
+    verify_token(authorization)
+    code_str = str(req.code or "").strip()
+    if not code_str:
+        raise HTTPException(status_code=400, detail="Code cannot be empty")
+    if len(code_str) > 12000:
+        raise HTTPException(status_code=400, detail="Code exceeds maximum length (12000 chars)")
+
+    lowered = code_str.lower()
+    for pat in FORBIDDEN_CODE_PATTERNS:
+        if pat.lower() in lowered:
+            raise HTTPException(status_code=403, detail=f"Forbidden pattern in code: {pat}")
+
+    timeout_sec = max(1, min(int(req.timeout_sec or 10), 10))
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        safe_data_name = ""
+        if req.file_base64 and req.filename:
+            safe_data_name = os.path.basename(req.filename).replace("..", "_")
+            data_path = os.path.join(tmpdir, safe_data_name)
+            try:
+                with open(data_path, "wb") as f:
+                    f.write(base64.b64decode(req.file_base64))
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid data file base64: {exc}")
+
+        user_script_path = os.path.join(tmpdir, "_user_code.py")
+        with open(user_script_path, "w", encoding="utf-8") as f:
+            f.write(code_str)
+
+        runner_path = os.path.join(tmpdir, "_runner.py")
+        runner_code = (
+            "import os, sys\n"
+            "try:\n"
+            "    import matplotlib\n"
+            "    matplotlib.use('Agg')\n"
+            "    import matplotlib.pyplot as plt\n"
+            "except Exception:\n"
+            "    plt = None\n"
+            f"DATA_FILE = {safe_data_name!r}\n"
+            "ns = {'__name__': '__main__', 'DATA_FILE': DATA_FILE}\n"
+            "with open('_user_code.py', 'r', encoding='utf-8') as f:\n"
+            "    exec(compile(f.read(), '_user_code.py', 'exec'), ns)\n"
+            "if plt is not None and plt.get_fignums():\n"
+            "    plt.savefig('_chart_out.png', bbox_inches='tight', dpi=150)\n"
+        )
+        with open(runner_path, "w", encoding="utf-8") as f:
+            f.write(runner_code)
+
+        try:
+            proc = subprocess.run(
+                [sys.executable, runner_path],
+                cwd=tmpdir,
+                env={},
+                timeout=timeout_sec,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "ok": False,
+                "error": "EXECUTION_TIMEOUT",
+                "stdout": "",
+                "stderr": f"Execution exceeded {timeout_sec}s limit",
+                "exit_code": -1,
+                "chart_base64": None,
+            }
+
+        chart_b64 = None
+        chart_path = os.path.join(tmpdir, "_chart_out.png")
+        if os.path.exists(chart_path):
+            with open(chart_path, "rb") as cf:
+                chart_b64 = base64.b64encode(cf.read()).decode("ascii")
+
+        return {
+            "ok": proc.returncode == 0,
+            "exit_code": proc.returncode,
+            "stdout": (proc.stdout or "")[:8000],
+            "stderr": (proc.stderr or "")[:4000],
+            "chart_base64": chart_b64,
+        }
