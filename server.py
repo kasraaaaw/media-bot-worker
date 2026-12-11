@@ -155,7 +155,7 @@ def resolve_ig_via_api(url: str, raw_cookie: Optional[str]) -> Optional[dict]:
             if sr.ok:
                 sd = sr.json() or {}
                 hs = str(sd.get("data") or "")
-                vm = re.search(r"href=['"](https?://[^'"]+\.mp4[^'"]*)['"]", hs, re.I)
+                vm = re.search(r"""href=['"](https?://[^'"]+\.mp4[^'"]*)['"]""", hs, re.I)
                 if vm:
                     return {"ok": True, "url": vm.group(1).replace("&amp;", "&"), "title": "Instagram Video", "is_video": True}
         except Exception:
