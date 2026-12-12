@@ -729,3 +729,43 @@ async def code_exec_tool(
             "stderr": (proc.stderr or "")[:4000],
             "chart_base64": chart_b64,
         }
+
+
+class TtsRequest(BaseModel):
+    text: str
+    voice: str = "fa-IR-DilaraNeural"
+
+
+@app.post("/tools/tts")
+async def tts_tool(
+    req: TtsRequest,
+    authorization: Optional[str] = Header(None)
+):
+    import base64
+    import edge_tts
+
+    verify_token(authorization)
+    clean_text = str(req.text or "").strip()
+    if not clean_text:
+        raise HTTPException(status_code=400, detail="Text cannot be empty")
+    clean_text = clean_text[:2000]
+    chosen_voice = str(req.voice or "fa-IR-DilaraNeural").strip() or "fa-IR-DilaraNeural"
+
+    try:
+        comm = edge_tts.Communicate(clean_text, chosen_voice)
+        audio_chunks = []
+        async for chunk in comm.stream():
+            if chunk.get("type") == "audio" and chunk.get("data"):
+                audio_chunks.append(chunk["data"])
+        audio_bytes = b"".join(audio_chunks)
+        if not audio_bytes:
+            return {"ok": False, "error": "EMPTY_AUDIO"}
+        return {
+            "ok": True,
+            "audio_base64": base64.b64encode(audio_bytes).decode("ascii"),
+            "mime_type": "audio/mpeg",
+            "voice": chosen_voice,
+            "provider": "edge-tts",
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"TTS failed: {exc}")
