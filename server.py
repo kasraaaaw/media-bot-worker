@@ -742,30 +742,77 @@ async def tts_tool(
     authorization: Optional[str] = Header(None)
 ):
     import base64
-    import edge_tts
+    import shutil
+    import subprocess
 
     verify_token(authorization)
     clean_text = str(req.text or "").strip()
     if not clean_text:
-        raise HTTPException(status_code=400, detail="Text cannot be empty")
+        return {"ok": False, "error": "EMPTY_TEXT"}
     clean_text = clean_text[:2000]
     chosen_voice = str(req.voice or "fa-IR-DilaraNeural").strip() or "fa-IR-DilaraNeural"
+    voices_to_try = [chosen_voice]
+    if chosen_voice != "fa-IR-FaridNeural":
+        voices_to_try.append("fa-IR-FaridNeural")
 
     try:
-        comm = edge_tts.Communicate(clean_text, chosen_voice)
-        audio_chunks = []
-        async for chunk in comm.stream():
-            if chunk.get("type") == "audio" and chunk.get("data"):
-                audio_chunks.append(chunk["data"])
-        audio_bytes = b"".join(audio_chunks)
-        if not audio_bytes:
-            return {"ok": False, "error": "EMPTY_AUDIO"}
+        import edge_tts
+    except Exception as imp_exc:
+        return {"ok": False, "error": f"EDGE_TTS_IMPORT_FAILED: {imp_exc}"}
+
+    errors = []
+    audio_bytes = b""
+    used_voice = chosen_voice
+    for v in voices_to_try:
+        try:
+            comm = edge_tts.Communicate(clean_text, v)
+            audio_chunks = []
+            async for chunk in comm.stream():
+                if chunk.get("type") == "audio" and chunk.get("data"):
+                    audio_chunks.append(chunk["data"])
+            candidate = b"".join(audio_chunks)
+            if candidate:
+                audio_bytes = candidate
+                used_voice = v
+                break
+            errors.append(f"{v}:EMPTY_AUDIO")
+        except Exception as exc:
+            errors.append(f"{v}:{type(exc).__name__}:{str(exc)[:140]}")
+
+    if not audio_bytes:
         return {
-            "ok": True,
-            "audio_base64": base64.b64encode(audio_bytes).decode("ascii"),
-            "mime_type": "audio/mpeg",
-            "voice": chosen_voice,
-            "provider": "edge-tts",
+            "ok": False,
+            "error": "TTS_FAILED",
+            "detail": " | ".join(errors)[:300],
         }
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"TTS failed: {exc}")
+
+    # Convert MP3 to OGG/Opus with ffmpeg so Telegram sendVoice plays natively
+    out_bytes = audio_bytes
+    out_mime = "audio/mpeg"
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                in_path = os.path.join(tmpdir, "in.mp3")
+                out_path = os.path.join(tmpdir, "out.ogg")
+                with open(in_path, "wb") as f:
+                    f.write(audio_bytes)
+                proc = subprocess.run(
+                    [ffmpeg_bin, "-y", "-i", in_path, "-c:a", "libopus", "-b:a", "32k", "-vbr", "on", "-compression_level", "10", out_path],
+                    capture_output=True,
+                    timeout=10,
+                )
+                if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                    with open(out_path, "rb") as f:
+                        out_bytes = f.read()
+                    out_mime = "audio/ogg"
+        except Exception as ff_exc:
+            logger.warning(f"ffmpeg ogg conversion skipped: {ff_exc}")
+
+    return {
+        "ok": True,
+        "audio_base64": base64.b64encode(out_bytes).decode("ascii"),
+        "mime_type": out_mime,
+        "voice": used_voice,
+        "provider": "edge-tts",
+    }
