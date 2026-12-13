@@ -733,7 +733,8 @@ async def code_exec_tool(
 
 class TtsRequest(BaseModel):
     text: str
-    voice: str = "fa-IR-DilaraNeural"
+    voice: str = "fa-IR-FaridNeural"
+    rate: str = "-4%"
 
 
 @app.post("/tools/tts")
@@ -749,11 +750,13 @@ async def tts_tool(
     clean_text = str(req.text or "").strip()
     if not clean_text:
         return {"ok": False, "error": "EMPTY_TEXT"}
-    clean_text = clean_text[:2000]
-    chosen_voice = str(req.voice or "fa-IR-DilaraNeural").strip() or "fa-IR-DilaraNeural"
+    clean_text = clean_text[:3500]
+    chosen_voice = str(req.voice or "fa-IR-FaridNeural").strip() or "fa-IR-FaridNeural"
+    chosen_rate = str(req.rate or "-4%").strip() or "-4%"
     voices_to_try = [chosen_voice]
-    if chosen_voice != "fa-IR-FaridNeural":
-        voices_to_try.append("fa-IR-FaridNeural")
+    fallback_voice = "fa-IR-DilaraNeural" if chosen_voice == "fa-IR-FaridNeural" else "fa-IR-FaridNeural"
+    if fallback_voice not in voices_to_try:
+        voices_to_try.append(fallback_voice)
 
     try:
         import edge_tts
@@ -765,7 +768,7 @@ async def tts_tool(
     used_voice = chosen_voice
     for v in voices_to_try:
         try:
-            comm = edge_tts.Communicate(clean_text, v)
+            comm = edge_tts.Communicate(clean_text, v, rate=chosen_rate)
             audio_chunks = []
             async for chunk in comm.stream():
                 if chunk.get("type") == "audio" and chunk.get("data"):
