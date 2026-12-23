@@ -191,6 +191,8 @@ class ResolveRequest(BaseModel):
     url: str
     ig_cookie: Optional[str] = None
     yt_cookie: Optional[str] = None
+    yt_cookie_backup: Optional[str] = None
+    audio_only: Optional[bool] = False
 
 class UploadRequest(BaseModel):
     url: str
@@ -206,6 +208,8 @@ class UploadRequest(BaseModel):
     cache_sync_url: Optional[str] = None
     ig_cookie: Optional[str] = None
     yt_cookie: Optional[str] = None
+    yt_cookie_backup: Optional[str] = None
+    audio_only: Optional[bool] = False
 
 @app.get("/")
 async def root():
@@ -366,19 +370,26 @@ async def process_and_upload(req: UploadRequest):
     with tempfile.TemporaryDirectory() as tmpdir:
         out_path = os.path.join(tmpdir, "video.%(ext)s")
         ydl_format = "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
-        if req.max_height and req.max_height > 0:
+        if req.audio_only:
+            ydl_format = "ba[ext=m4a]/ba/bestaudio"
+        elif req.max_height and req.max_height > 0:
             h = min(int(req.max_height), 480)
             ydl_format = f"bv*[height<={h}][ext=mp4]+ba[ext=m4a]/b[height<={h}][ext=mp4]/b[height<={h}]/bv*[ext=mp4]+ba[ext=m4a]/b"
         elif req.format and req.format.strip():
             ydl_format = req.format.strip()
 
         lower_u = req.url.lower()
+        is_yt_url = ("youtube.com" in lower_u or "youtu.be" in lower_u)
         ig_ck_file = write_ig_cookiefile(req.ig_cookie, tmpdir) if "instagram.com" in lower_u else None
-        yt_ck_file = write_yt_cookiefile(req.yt_cookie, tmpdir) if ("youtube.com" in lower_u or "youtu.be" in lower_u) else None
+        yt_ck_file = write_yt_cookiefile(req.yt_cookie, tmpdir) if is_yt_url else None
+        yt_bkp_dir = os.path.join(tmpdir, "bkp_ck")
+        if is_yt_url and req.yt_cookie_backup:
+            os.makedirs(yt_bkp_dir, exist_ok=True)
+        yt_ck_backup_file = write_yt_cookiefile(req.yt_cookie_backup, yt_bkp_dir) if (is_yt_url and req.yt_cookie_backup) else None
         ydl_opts = {
             "outtmpl": out_path,
             "format": ydl_format,
-            "merge_output_format": "mp4",
+            "merge_output_format": "m4a" if req.audio_only else "mp4",
             "quiet": True,
             "no_warnings": True,
             "max_filesize": 2000 * 1024 * 1024,
@@ -414,14 +425,31 @@ async def process_and_upload(req: UploadRequest):
                             f.write(chunk)
                 return direct_path, req.title or "Video"
 
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(req.url, download=True)
-                downloaded_file = ydl.prepare_filename(info)
-                base, _ = os.path.splitext(downloaded_file)
-                mp4_file = base + ".mp4"
-                if os.path.exists(mp4_file):
-                    downloaded_file = mp4_file
-                return downloaded_file, info.get("title", req.title)
+            cookie_attempts = [yt_ck_file, yt_ck_backup_file, None] if is_yt_url else [ig_ck_file]
+            last_err = None
+            for idx_ck, ck_path in enumerate(cookie_attempts):
+                if idx_ck > 0 and ck_path is None and is_yt_url and cookie_attempts[0] is None and cookie_attempts[1] is None:
+                    break
+                attempt_opts = dict(ydl_opts)
+                if ck_path:
+                    attempt_opts["cookiefile"] = ck_path
+                else:
+                    attempt_opts.pop("cookiefile", None)
+                try:
+                    with yt_dlp.YoutubeDL(attempt_opts) as ydl:
+                        info = ydl.extract_info(req.url, download=True)
+                        downloaded_file = ydl.prepare_filename(info)
+                        base, _ = os.path.splitext(downloaded_file)
+                        target_ext = ".m4a" if req.audio_only else ".mp4"
+                        cand_file = base + target_ext
+                        if os.path.exists(cand_file):
+                            downloaded_file = cand_file
+                        return downloaded_file, info.get("title", req.title)
+                except Exception as exc:
+                    last_err = exc
+                    if not is_yt_url:
+                        raise
+            raise last_err
 
         try:
             downloaded_file, detected_title = await loop.run_in_executor(None, download_media)
