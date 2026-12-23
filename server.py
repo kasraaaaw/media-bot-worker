@@ -511,7 +511,7 @@ async def resolve_media(
                 "quiet": True,
                 "no_warnings": True,
                 "skip_download": True,
-                "format": "b[ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/b/best",
+                "format": "b[ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/b/bestvideo+bestaudio/best",
             }
             lower_u = req.url.lower()
             if "instagram.com" in lower_u:
