@@ -353,10 +353,12 @@ async def tg_bot_send_video(chat_id: int, file_path: str, caption: str, as_docum
     thumb_path = ""
     thumb_fp = None
     try:
-        duration, width, height = (0, 0, 0) if as_document else _probe_video_meta(file_path)
-        if not as_document:
+        if as_document:
+            duration, width, height = 0, 0, 0
+        else:
+            duration, width, height = await asyncio.to_thread(_probe_video_meta, file_path)
             cand_thumb = file_path + ".thumb.jpg"
-            if _extract_thumbnail(file_path, cand_thumb):
+            if await asyncio.to_thread(_extract_thumbnail, file_path, cand_thumb):
                 thumb_path = cand_thumb
         last_up_err = None
         for attempt in range(2):
@@ -570,7 +572,7 @@ def split_mp4_for_bot_api(input_path: str, out_dir: str, max_mb: float = 44.0):
     ).strip()
     duration = float(dur_out or 0)
     num_parts = max(2, math.ceil(size_bytes / max_bytes))
-    seg_time = max(10, int(duration / num_parts)) if duration > 0 else 180
+    seg_time = max(10, int(math.ceil(duration / num_parts)) + 2) if duration > 0 else 180
     pattern = os.path.join(out_dir, "part_%03d.mp4")
     proc = subprocess.run(
         ["ffmpeg", "-y", "-i", input_path, "-c", "copy", "-map", "0", "-f", "segment", "-segment_time", str(seg_time), "-segment_format_options", "movflags=+faststart", "-reset_timestamps", "1", pattern],
