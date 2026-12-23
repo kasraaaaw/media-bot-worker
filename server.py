@@ -74,6 +74,31 @@ def write_ig_cookiefile(raw_cookie: Optional[str], out_dir: str) -> Optional[str
         f.write("\n".join(lines) + "\n")
     return cookie_path
 
+def write_yt_cookiefile(raw_cookie: Optional[str], out_dir: str) -> Optional[str]:
+    cookie_str = (raw_cookie or os.environ.get("YT_COOKIE", "") or os.environ.get("YOUTUBE_COOKIE", "") or "").strip()
+    if not cookie_str:
+        return None
+    cookie_path = os.path.join(out_dir, "yt_cookies.txt")
+    if "\t" in cookie_str or cookie_str.startswith("# Netscape"):
+        with open(cookie_path, "w", encoding="utf-8") as f:
+            f.write(cookie_str)
+        return cookie_path
+    lines = ["# Netscape HTTP Cookie File"]
+    for part in cookie_str.split(";"):
+        part = part.strip()
+        if "=" not in part:
+            continue
+        name, val = part.split("=", 1)
+        name = name.strip()
+        val = val.strip()
+        if name and val:
+            lines.append(f".youtube.com\tTRUE\t/\tTRUE\t2147483647\t{name}\t{val}")
+    if len(lines) <= 1:
+        return None
+    with open(cookie_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return cookie_path
+
 def resolve_ig_via_api(url: str, raw_cookie: Optional[str]) -> Optional[dict]:
     cookie_str = (raw_cookie or os.environ.get("IG_COOKIE", "") or "").strip()
     csrf = "missing"
@@ -165,6 +190,7 @@ def resolve_ig_via_api(url: str, raw_cookie: Optional[str]) -> Optional[dict]:
 class ResolveRequest(BaseModel):
     url: str
     ig_cookie: Optional[str] = None
+    yt_cookie: Optional[str] = None
 
 class UploadRequest(BaseModel):
     url: str
@@ -179,6 +205,7 @@ class UploadRequest(BaseModel):
     source_url: Optional[str] = None
     cache_sync_url: Optional[str] = None
     ig_cookie: Optional[str] = None
+    yt_cookie: Optional[str] = None
 
 @app.get("/")
 async def root():
@@ -345,7 +372,9 @@ async def process_and_upload(req: UploadRequest):
         elif req.format and req.format.strip():
             ydl_format = req.format.strip()
 
-        ig_ck_file = write_ig_cookiefile(req.ig_cookie, tmpdir) if "instagram.com" in req.url.lower() else None
+        lower_u = req.url.lower()
+        ig_ck_file = write_ig_cookiefile(req.ig_cookie, tmpdir) if "instagram.com" in lower_u else None
+        yt_ck_file = write_yt_cookiefile(req.yt_cookie, tmpdir) if ("youtube.com" in lower_u or "youtu.be" in lower_u) else None
         ydl_opts = {
             "outtmpl": out_path,
             "format": ydl_format,
@@ -356,6 +385,8 @@ async def process_and_upload(req: UploadRequest):
         }
         if ig_ck_file:
             ydl_opts["cookiefile"] = ig_ck_file
+        elif yt_ck_file:
+            ydl_opts["cookiefile"] = yt_ck_file
 
         loop = asyncio.get_event_loop()
         is_direct_mp4 = ("/dlproxy/" in req.url) or bool(re.search(r"\.mp4(?:\?|$)", req.url, re.IGNORECASE))
@@ -482,10 +513,15 @@ async def resolve_media(
                 "skip_download": True,
                 "format": "b[ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/b/best",
             }
-            if "instagram.com" in req.url.lower():
+            lower_u = req.url.lower()
+            if "instagram.com" in lower_u:
                 ck = write_ig_cookiefile(req.ig_cookie, tmpdir)
                 if ck:
                     ydl_opts["cookiefile"] = ck
+            elif "youtube.com" in lower_u or "youtu.be" in lower_u:
+                yt_ck = write_yt_cookiefile(req.yt_cookie, tmpdir)
+                if yt_ck:
+                    ydl_opts["cookiefile"] = yt_ck
             try:
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(req.url, download=False)
