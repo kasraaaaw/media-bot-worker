@@ -289,31 +289,91 @@ async def tg_bot_send_message(chat_id: int, text: str, reply_markup: Optional[di
     async with aiohttp.ClientSession() as session:
         await session.post(url, json=payload)
 
+def _probe_video_meta(file_path: str):
+    duration, width, height = 0, 0, 0
+    try:
+        out = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height:format=duration",
+             "-of", "json", file_path],
+            text=True, timeout=15
+        )
+        info = json.loads(out or "{}")
+        streams = info.get("streams") or []
+        if streams:
+            width = int(streams[0].get("width") or 0)
+            height = int(streams[0].get("height") or 0)
+        duration = int(round(float((info.get("format") or {}).get("duration") or 0)))
+    except Exception as exc:
+        logger.warning(f"ffprobe meta failed: {exc}")
+    return duration, width, height
+
+def _extract_thumbnail(file_path: str, thumb_path: str) -> bool:
+    for seek in ("1", "0"):
+        try:
+            subprocess.run(
+                ["ffmpeg", "-y", "-ss", seek, "-i", file_path, "-vframes", "1", "-vf", "scale=320:-2", "-q:v", "5", thumb_path],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15
+            )
+            if os.path.isfile(thumb_path) and os.path.getsize(thumb_path) > 0:
+                return True
+        except Exception:
+            continue
+    return False
+
 async def tg_bot_send_video(chat_id: int, file_path: str, caption: str, as_document: bool = False):
     method = "sendDocument" if as_document else "sendVideo"
     field = "document" if as_document else "video"
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
     timeout = aiohttp.ClientTimeout(total=300)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        with open(file_path, "rb") as f:
-            data = aiohttp.FormData()
-            data.add_field("chat_id", str(chat_id))
-            data.add_field("caption", caption[:1024])
-            if not as_document:
-                data.add_field("supports_streaming", "true")
-            data.add_field(field, f, filename=os.path.basename(file_path), content_type="video/mp4")
-            async with session.post(url, data=data) as resp:
-                res = await resp.json()
-                if not res.get("ok"):
-                    raise RuntimeError(f"Telegram {method} failed: {res.get('description', resp.status)}")
-                msg = res.get("result") or {}
-                media_obj = msg.get(field) or msg.get("document") or msg.get("video") or {}
-                return {
-                    "message_id": msg.get("message_id"),
-                    "file_id": media_obj.get("file_id"),
-                    "method": method,
-                    "field": field,
-                }
+    thumb_path = ""
+    thumb_fp = None
+    try:
+        duration, width, height = (0, 0, 0) if as_document else _probe_video_meta(file_path)
+        if not as_document:
+            cand_thumb = file_path + ".thumb.jpg"
+            if _extract_thumbnail(file_path, cand_thumb):
+                thumb_path = cand_thumb
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            with open(file_path, "rb") as f:
+                data = aiohttp.FormData()
+                data.add_field("chat_id", str(chat_id))
+                data.add_field("caption", caption[:1024])
+                if not as_document:
+                    data.add_field("supports_streaming", "true")
+                    if duration > 0:
+                        data.add_field("duration", str(duration))
+                    if width > 0:
+                        data.add_field("width", str(width))
+                    if height > 0:
+                        data.add_field("height", str(height))
+                    if thumb_path:
+                        thumb_fp = open(thumb_path, "rb")
+                        data.add_field("thumbnail", thumb_fp, filename="thumb.jpg", content_type="image/jpeg")
+                data.add_field(field, f, filename=os.path.basename(file_path), content_type="video/mp4")
+                async with session.post(url, data=data) as resp:
+                    res = await resp.json()
+                    if not res.get("ok"):
+                        raise RuntimeError(f"Telegram {method} failed: {res.get('description', resp.status)}")
+                    msg = res.get("result") or {}
+                    media_obj = msg.get(field) or msg.get("document") or msg.get("video") or {}
+                    return {
+                        "message_id": msg.get("message_id"),
+                        "file_id": media_obj.get("file_id"),
+                        "method": method,
+                        "field": field,
+                    }
+    finally:
+        if thumb_fp:
+            try:
+                thumb_fp.close()
+            except Exception:
+                pass
+        if thumb_path and os.path.exists(thumb_path):
+            try:
+                os.remove(thumb_path)
+            except Exception:
+                pass
 
 async def archive_to_storage_channel(storage_chat_id: str, uploaded_parts: list, title: str, source_url: str):
     if not BOT_TOKEN or not storage_chat_id or not str(storage_chat_id).strip().startswith("-"):
@@ -432,7 +492,7 @@ async def _send_yt_batch_from_dir(job_id: str, start_part: int, batch_size: int,
 
 @app.post("/send_batch")
 async def send_batch(req: SendBatchRequest, background_tasks: BackgroundTasks, authorization: Optional[str] = Header(None)):
-    verify_auth(authorization)
+    verify_token(authorization)
     safe_id = re.sub(r"[^A-Za-z0-9_-]", "", req.job_id or "")
     meta_path = os.path.join("/tmp/yt_batches", safe_id, "meta.json")
     if not safe_id or not os.path.isfile(meta_path):
@@ -454,7 +514,7 @@ def split_mp4_for_bot_api(input_path: str, out_dir: str, max_mb: float = 44.0):
     seg_time = max(10, int(duration / num_parts)) if duration > 0 else 180
     pattern = os.path.join(out_dir, "part_%03d.mp4")
     subprocess.run(
-        ["ffmpeg", "-y", "-i", input_path, "-c", "copy", "-map", "0", "-f", "segment", "-segment_time", str(seg_time), "-reset_timestamps", "1", pattern],
+        ["ffmpeg", "-y", "-i", input_path, "-c", "copy", "-map", "0", "-f", "segment", "-segment_time", str(seg_time), "-segment_format_options", "movflags=+faststart", "-reset_timestamps", "1", pattern],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
     )
     parts = sorted(glob.glob(os.path.join(out_dir, "part_*.mp4")))
