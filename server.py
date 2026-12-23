@@ -442,53 +442,61 @@ def _cleanup_old_yt_batches(root_dir: str = "/tmp/yt_batches", max_age_sec: int 
         pass
 
 async def _send_yt_batch_from_dir(job_id: str, start_part: int, batch_size: int, chat_id: int):
-    job_dir = os.path.join("/tmp/yt_batches", re.sub(r"[^A-Za-z0-9_-]", "", job_id))
-    meta_path = os.path.join(job_dir, "meta.json")
-    if not os.path.isfile(meta_path):
-        await tg_bot_send_message(chat_id, "⚠️ این درخواست منقضی شده است؛ لطفاً لینک را دوباره بفرستید.")
-        return False
-    with open(meta_path, "r", encoding="utf-8") as f:
-        meta = json.load(f)
-    parts = meta.get("parts") or []
-    total = len(parts)
-    if total == 0:
-        return False
-    start_idx = max(0, int(start_part) - 1)
-    end_idx = min(total - 1, start_idx + max(1, int(batch_size)) - 1)
-    caption = meta.get("caption") or ""
-    storage_chat_id = meta.get("storage_chat_id") or ""
-    title = meta.get("title") or "Video"
-    source_url = meta.get("source_url") or ""
-    as_doc = bool(meta.get("as_document", False))
-    sent_now = []
-    for idx in range(start_idx, end_idx + 1):
-        part_path = parts[idx]
-        if not os.path.isfile(part_path):
-            continue
-        part_num = idx + 1
-        part_cap = f"{caption}\n📦 بخش {part_num} از {total}" if total > 1 else caption
-        up_info = await tg_bot_send_video(chat_id, part_path, part_cap, as_document=as_doc)
-        up_info["caption"] = part_cap
-        sent_now.append(up_info)
-    if storage_chat_id and sent_now:
-        await archive_to_storage_channel(storage_chat_id, sent_now, title, source_url)
-    if end_idx < total - 1:
-        next_start = end_idx + 2
-        next_end = min(total, next_start + max(1, int(batch_size)) - 1)
-        next_count = next_end - next_start + 1
-        btn_text = f"📦 ارسال {next_count} پارت بعدی (بخش {next_start} تا {next_end})"
-        await tg_bot_send_message(
-            chat_id,
-            f"📦 پارت‌های {start_idx + 1} تا {end_idx + 1} از {total} با موفقیت ارسال شد.\n\nبرای دریافت بخش‌های بعدی روی دکمهٔ زیر بزنید:",
-            reply_markup={"inline_keyboard": [[{"text": btn_text, "callback_data": f"rwparts:{job_id}:{next_start}"}]]}
-        )
-    else:
-        await tg_bot_send_message(chat_id, f"✅ همهٔ {total} بخش مستقل ویدیو با موفقیت ارسال شد!")
+    try:
+        job_dir = os.path.join("/tmp/yt_batches", re.sub(r"[^A-Za-z0-9_-]", "", job_id))
+        meta_path = os.path.join(job_dir, "meta.json")
+        if not os.path.isfile(meta_path):
+            await tg_bot_send_message(chat_id, "⚠️ این درخواست منقضی شده است؛ لطفاً لینک را دوباره بفرستید.")
+            return False
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        parts = meta.get("parts") or []
+        total = len(parts)
+        if total == 0:
+            return False
+        start_idx = max(0, int(start_part) - 1)
+        end_idx = min(total - 1, start_idx + max(1, int(batch_size)) - 1)
+        caption = meta.get("caption") or ""
+        storage_chat_id = meta.get("storage_chat_id") or ""
+        title = meta.get("title") or "Video"
+        source_url = meta.get("source_url") or ""
+        as_doc = bool(meta.get("as_document", False))
+        sent_now = []
+        for idx in range(start_idx, end_idx + 1):
+            part_path = parts[idx]
+            if not os.path.isfile(part_path):
+                continue
+            part_num = idx + 1
+            part_cap = f"{caption}\n📦 بخش {part_num} از {total}" if total > 1 else caption
+            up_info = await tg_bot_send_video(chat_id, part_path, part_cap, as_document=as_doc)
+            up_info["caption"] = part_cap
+            sent_now.append(up_info)
+        if storage_chat_id and sent_now:
+            await archive_to_storage_channel(storage_chat_id, sent_now, title, source_url)
+        if end_idx < total - 1:
+            next_start = end_idx + 2
+            next_end = min(total, next_start + max(1, int(batch_size)) - 1)
+            next_count = next_end - next_start + 1
+            btn_text = f"📦 ارسال {next_count} پارت بعدی (بخش {next_start} تا {next_end})"
+            await tg_bot_send_message(
+                chat_id,
+                f"📦 پارت‌های {start_idx + 1} تا {end_idx + 1} از {total} با موفقیت ارسال شد.\n\nبرای دریافت بخش‌های بعدی روی دکمهٔ زیر بزنید:",
+                reply_markup={"inline_keyboard": [[{"text": btn_text, "callback_data": f"rwparts:{job_id}:{next_start}"}]]}
+            )
+        else:
+            await tg_bot_send_message(chat_id, f"✅ همهٔ {total} بخش مستقل ویدیو با موفقیت ارسال شد!")
+            try:
+                shutil.rmtree(job_dir, ignore_errors=True)
+            except Exception:
+                pass
+        return True
+    except Exception as exc:
+        logger.error(f"Batch send failed for {job_id}: {exc}")
         try:
-            shutil.rmtree(job_dir, ignore_errors=True)
+            await tg_bot_send_message(chat_id, f"❌ خطا در ارسال پارت‌ها:\n{str(exc)[:200]}")
         except Exception:
             pass
-    return True
+        return False
 
 @app.post("/send_batch")
 async def send_batch(req: SendBatchRequest, background_tasks: BackgroundTasks, authorization: Optional[str] = Header(None)):
@@ -513,10 +521,13 @@ def split_mp4_for_bot_api(input_path: str, out_dir: str, max_mb: float = 44.0):
     num_parts = max(2, math.ceil(size_bytes / max_bytes))
     seg_time = max(10, int(duration / num_parts)) if duration > 0 else 180
     pattern = os.path.join(out_dir, "part_%03d.mp4")
-    subprocess.run(
-        ["ffmpeg", "-y", "-i", input_path, "-c", "copy", "-map", "0", "-f", "segment", "-segment_time", str(seg_time), "-segment_format_options", "movflags=+faststart", "-reset_timestamps", "1", pattern],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    proc = subprocess.run(
+        ["ffmpeg", "-y", "-fflags", "+genpts", "-i", input_path, "-c", "copy", "-map", "0", "-f", "segment", "-segment_time", str(seg_time), "-avoid_negative_ts", "make_zero", "-segment_format_options", "movflags=+faststart", "-reset_timestamps", "1", pattern],
+        capture_output=True, text=True
     )
+    if proc.returncode != 0:
+        err_tail = (proc.stderr or proc.stdout or "").strip()[-200:]
+        raise RuntimeError(f"ffmpeg split failed ({proc.returncode}): {err_tail}")
     parts = sorted(glob.glob(os.path.join(out_dir, "part_*.mp4")))
     return parts if parts else [input_path]
 
