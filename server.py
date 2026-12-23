@@ -325,7 +325,7 @@ async def tg_bot_send_video(chat_id: int, file_path: str, caption: str, as_docum
     method = "sendDocument" if as_document else "sendVideo"
     field = "document" if as_document else "video"
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
-    timeout = aiohttp.ClientTimeout(total=300)
+    timeout = aiohttp.ClientTimeout(total=600, sock_connect=30, sock_read=180)
     thumb_path = ""
     thumb_fp = None
     try:
@@ -334,35 +334,50 @@ async def tg_bot_send_video(chat_id: int, file_path: str, caption: str, as_docum
             cand_thumb = file_path + ".thumb.jpg"
             if _extract_thumbnail(file_path, cand_thumb):
                 thumb_path = cand_thumb
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            with open(file_path, "rb") as f:
-                data = aiohttp.FormData()
-                data.add_field("chat_id", str(chat_id))
-                data.add_field("caption", caption[:1024])
-                if not as_document:
-                    data.add_field("supports_streaming", "true")
-                    if duration > 0:
-                        data.add_field("duration", str(duration))
-                    if width > 0:
-                        data.add_field("width", str(width))
-                    if height > 0:
-                        data.add_field("height", str(height))
-                    if thumb_path:
-                        thumb_fp = open(thumb_path, "rb")
-                        data.add_field("thumbnail", thumb_fp, filename="thumb.jpg", content_type="image/jpeg")
-                data.add_field(field, f, filename=os.path.basename(file_path), content_type="video/mp4")
-                async with session.post(url, data=data) as resp:
-                    res = await resp.json()
-                    if not res.get("ok"):
-                        raise RuntimeError(f"Telegram {method} failed: {res.get('description', resp.status)}")
-                    msg = res.get("result") or {}
-                    media_obj = msg.get(field) or msg.get("document") or msg.get("video") or {}
-                    return {
-                        "message_id": msg.get("message_id"),
-                        "file_id": media_obj.get("file_id"),
-                        "method": method,
-                        "field": field,
-                    }
+        last_up_err = None
+        for attempt in range(2):
+            try:
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    with open(file_path, "rb") as f:
+                        data = aiohttp.FormData()
+                        data.add_field("chat_id", str(chat_id))
+                        data.add_field("caption", caption[:1024])
+                        if not as_document:
+                            data.add_field("supports_streaming", "true")
+                            if duration > 0:
+                                data.add_field("duration", str(duration))
+                            if width > 0:
+                                data.add_field("width", str(width))
+                            if height > 0:
+                                data.add_field("height", str(height))
+                            if thumb_path:
+                                thumb_fp = open(thumb_path, "rb")
+                                data.add_field("thumbnail", thumb_fp, filename="thumb.jpg", content_type="image/jpeg")
+                        data.add_field(field, f, filename=os.path.basename(file_path), content_type="video/mp4")
+                        async with session.post(url, data=data) as resp:
+                            res = await resp.json()
+                            if not res.get("ok"):
+                                raise RuntimeError(f"Telegram {method} failed: {res.get('description', resp.status)}")
+                            msg = res.get("result") or {}
+                            media_obj = msg.get(field) or msg.get("document") or msg.get("video") or {}
+                            return {
+                                "message_id": msg.get("message_id"),
+                                "file_id": media_obj.get("file_id"),
+                                "method": method,
+                                "field": field,
+                            }
+            except (asyncio.TimeoutError, aiohttp.ClientError) as up_exc:
+                last_up_err = up_exc
+                if thumb_fp:
+                    try:
+                        thumb_fp.close()
+                    except Exception:
+                        pass
+                    thumb_fp = None
+                if attempt == 0:
+                    await asyncio.sleep(2)
+                    continue
+                raise last_up_err
     finally:
         if thumb_fp:
             try:
@@ -491,9 +506,9 @@ async def _send_yt_batch_from_dir(job_id: str, start_part: int, batch_size: int,
                 pass
         return True
     except Exception as exc:
-        logger.error(f"Batch send failed for {job_id}: {exc}")
+        logger.error(f"Batch send failed for {job_id}: {type(exc).__name__}: {repr(exc)}")
         try:
-            await tg_bot_send_message(chat_id, f"❌ خطا در ارسال پارت‌ها:\n{str(exc)[:200]}")
+            await tg_bot_send_message(chat_id, f"❌ خطا در ارسال پارت‌ها:\n{type(exc).__name__}: {repr(exc)[:200]}")
         except Exception:
             pass
         return False
@@ -522,7 +537,7 @@ def split_mp4_for_bot_api(input_path: str, out_dir: str, max_mb: float = 44.0):
     seg_time = max(10, int(duration / num_parts)) if duration > 0 else 180
     pattern = os.path.join(out_dir, "part_%03d.mp4")
     proc = subprocess.run(
-        ["ffmpeg", "-y", "-fflags", "+genpts", "-i", input_path, "-c", "copy", "-map", "0", "-f", "segment", "-segment_time", str(seg_time), "-avoid_negative_ts", "make_zero", "-segment_format_options", "movflags=+faststart", "-reset_timestamps", "1", pattern],
+        ["ffmpeg", "-y", "-i", input_path, "-c", "copy", "-map", "0", "-f", "segment", "-segment_time", str(seg_time), "-segment_format_options", "movflags=+faststart", "-reset_timestamps", "1", pattern],
         capture_output=True, text=True
     )
     if proc.returncode != 0:
