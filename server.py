@@ -2,6 +2,10 @@ import os
 import re
 import math
 import glob
+import json
+import time
+import random
+import shutil
 import asyncio
 import subprocess
 import tempfile
@@ -193,6 +197,14 @@ class ResolveRequest(BaseModel):
     yt_cookie: Optional[str] = None
     yt_cookie_backup: Optional[str] = None
     audio_only: Optional[bool] = False
+    max_part_mb: Optional[float] = 44.0
+    batch_size: Optional[int] = 0
+
+class SendBatchRequest(BaseModel):
+    job_id: str
+    start_part: int = 1
+    batch_size: int = 3
+    chat_id: int
 
 class UploadRequest(BaseModel):
     url: str
@@ -210,6 +222,14 @@ class UploadRequest(BaseModel):
     yt_cookie: Optional[str] = None
     yt_cookie_backup: Optional[str] = None
     audio_only: Optional[bool] = False
+    max_part_mb: Optional[float] = 44.0
+    batch_size: Optional[int] = 0
+
+class SendBatchRequest(BaseModel):
+    job_id: str
+    start_part: int = 1
+    batch_size: int = 3
+    chat_id: int
 
 @app.get("/")
 async def root():
@@ -257,12 +277,17 @@ async def get_status(authorization: Optional[str] = Header(None)):
         "message": "Set BOT_TOKEN (or API_ID, API_HASH and SESSION_STRING) in Environment Secrets."
     }
 
-async def tg_bot_send_message(chat_id: int, text: str):
+async def tg_bot_send_message(chat_id: int, text: str, reply_markup: Optional[dict] = None, parse_mode: Optional[str] = None):
     if not BOT_TOKEN:
         return
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    payload = {"chat_id": chat_id, "text": text}
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
     async with aiohttp.ClientSession() as session:
-        await session.post(url, json={"chat_id": chat_id, "text": text})
+        await session.post(url, json=payload)
 
 async def tg_bot_send_video(chat_id: int, file_path: str, caption: str, as_document: bool = False):
     method = "sendDocument" if as_document else "sendVideo"
@@ -340,6 +365,80 @@ async def sync_archive_cache(cache_sync_url: str, source_url: str, title: str, u
             await session.post(cache_sync_url, json=payload, headers=headers)
     except Exception as exc:
         logger.warning(f"Cache sync failed: {exc}")
+
+def _cleanup_old_yt_batches(root_dir: str = "/tmp/yt_batches", max_age_sec: int = 7200):
+    try:
+        if not os.path.isdir(root_dir):
+            return
+        now = time.time()
+        for name in os.listdir(root_dir):
+            p = os.path.join(root_dir, name)
+            try:
+                if os.path.isdir(p) and (now - os.path.getmtime(p)) > max_age_sec:
+                    shutil.rmtree(p, ignore_errors=True)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+async def _send_yt_batch_from_dir(job_id: str, start_part: int, batch_size: int, chat_id: int):
+    job_dir = os.path.join("/tmp/yt_batches", re.sub(r"[^A-Za-z0-9_-]", "", job_id))
+    meta_path = os.path.join(job_dir, "meta.json")
+    if not os.path.isfile(meta_path):
+        await tg_bot_send_message(chat_id, "⚠️ این درخواست منقضی شده است؛ لطفاً لینک را دوباره بفرستید.")
+        return False
+    with open(meta_path, "r", encoding="utf-8") as f:
+        meta = json.load(f)
+    parts = meta.get("parts") or []
+    total = len(parts)
+    if total == 0:
+        return False
+    start_idx = max(0, int(start_part) - 1)
+    end_idx = min(total - 1, start_idx + max(1, int(batch_size)) - 1)
+    caption = meta.get("caption") or ""
+    storage_chat_id = meta.get("storage_chat_id") or ""
+    title = meta.get("title") or "Video"
+    source_url = meta.get("source_url") or ""
+    as_doc = bool(meta.get("as_document", False))
+    sent_now = []
+    for idx in range(start_idx, end_idx + 1):
+        part_path = parts[idx]
+        if not os.path.isfile(part_path):
+            continue
+        part_num = idx + 1
+        part_cap = f"{caption}\n📦 بخش {part_num} از {total}" if total > 1 else caption
+        up_info = await tg_bot_send_video(chat_id, part_path, part_cap, as_document=as_doc)
+        up_info["caption"] = part_cap
+        sent_now.append(up_info)
+    if storage_chat_id and sent_now:
+        await archive_to_storage_channel(storage_chat_id, sent_now, title, source_url)
+    if end_idx < total - 1:
+        next_start = end_idx + 2
+        next_end = min(total, next_start + max(1, int(batch_size)) - 1)
+        next_count = next_end - next_start + 1
+        btn_text = f"📦 ارسال {next_count} پارت بعدی (بخش {next_start} تا {next_end})"
+        await tg_bot_send_message(
+            chat_id,
+            f"📦 پارت‌های {start_idx + 1} تا {end_idx + 1} از {total} با موفقیت ارسال شد.\n\nبرای دریافت بخش‌های بعدی روی دکمهٔ زیر بزنید:",
+            reply_markup={"inline_keyboard": [[{"text": btn_text, "callback_data": f"rwparts:{job_id}:{next_start}"}]]}
+        )
+    else:
+        await tg_bot_send_message(chat_id, f"✅ همهٔ {total} بخش مستقل ویدیو با موفقیت ارسال شد!")
+        try:
+            shutil.rmtree(job_dir, ignore_errors=True)
+        except Exception:
+            pass
+    return True
+
+@app.post("/send_batch")
+async def send_batch(req: SendBatchRequest, background_tasks: BackgroundTasks, authorization: Optional[str] = Header(None)):
+    verify_auth(authorization)
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "", req.job_id or "")
+    meta_path = os.path.join("/tmp/yt_batches", safe_id, "meta.json")
+    if not safe_id or not os.path.isfile(meta_path):
+        raise HTTPException(status_code=404, detail="JOB_NOT_FOUND")
+    background_tasks.add_task(_send_yt_batch_from_dir, safe_id, max(1, int(req.start_part or 1)), max(1, int(req.batch_size or 3)), int(req.chat_id))
+    return {"ok": True, "job_id": safe_id, "start_part": req.start_part}
 
 def split_mp4_for_bot_api(input_path: str, out_dir: str, max_mb: float = 44.0):
     size_bytes = os.path.getsize(input_path)
@@ -477,15 +576,48 @@ async def process_and_upload(req: UploadRequest):
                     except Exception as arch_exc:
                         logger.warning(f"MTProto archive failed: {arch_exc}")
             else:
-                parts = await loop.run_in_executor(None, split_mp4_for_bot_api, downloaded_file, tmpdir)
-                total = len(parts)
-                for idx, part_path in enumerate(parts, start=1):
-                    part_cap = f"{caption}\n📦 بخش {idx} از {total}" if total > 1 else caption
-                    up_info = await tg_bot_send_video(req.chat_id, part_path, part_cap, as_document=bool(req.as_document))
-                    up_info["caption"] = part_cap
-                    uploaded_parts.append(up_info)
-                if req.storage_chat_id:
-                    await archive_to_storage_channel(req.storage_chat_id, uploaded_parts, detected_title or req.title or "Video", req.source_url or "")
+                target_part_mb = float(req.max_part_mb or 44.0)
+                if target_part_mb <= 0 or target_part_mb > 45.0:
+                    target_part_mb = 44.0
+                target_batch_size = int(req.batch_size or 0)
+                if is_yt_url and target_batch_size > 0:
+                    _cleanup_old_yt_batches()
+                    job_id = f"yt_{int(time.time())}_{os.getpid()}_{random.randint(100,999)}"
+                    job_dir = os.path.join("/tmp/yt_batches", job_id)
+                    os.makedirs(job_dir, exist_ok=True)
+                    parts = await loop.run_in_executor(None, split_mp4_for_bot_api, downloaded_file, job_dir, target_part_mb)
+                    if len(parts) > target_batch_size:
+                        meta = {
+                            "parts": parts,
+                            "caption": caption,
+                            "storage_chat_id": req.storage_chat_id or "",
+                            "title": detected_title or req.title or "Video",
+                            "source_url": req.source_url or "",
+                            "as_document": bool(req.as_document)
+                        }
+                        with open(os.path.join(job_dir, "meta.json"), "w", encoding="utf-8") as mf:
+                            json.dump(meta, mf)
+                        await _send_yt_batch_from_dir(job_id, 1, target_batch_size, int(req.chat_id))
+                        return
+                    total = len(parts)
+                    for idx, part_path in enumerate(parts, start=1):
+                        part_cap = f"{caption}\n📦 بخش {idx} از {total}" if total > 1 else caption
+                        up_info = await tg_bot_send_video(req.chat_id, part_path, part_cap, as_document=bool(req.as_document))
+                        up_info["caption"] = part_cap
+                        uploaded_parts.append(up_info)
+                    if req.storage_chat_id:
+                        await archive_to_storage_channel(req.storage_chat_id, uploaded_parts, detected_title or req.title or "Video", req.source_url or "")
+                    shutil.rmtree(job_dir, ignore_errors=True)
+                else:
+                    parts = await loop.run_in_executor(None, split_mp4_for_bot_api, downloaded_file, tmpdir, target_part_mb)
+                    total = len(parts)
+                    for idx, part_path in enumerate(parts, start=1):
+                        part_cap = f"{caption}\n📦 بخش {idx} از {total}" if total > 1 else caption
+                        up_info = await tg_bot_send_video(req.chat_id, part_path, part_cap, as_document=bool(req.as_document))
+                        up_info["caption"] = part_cap
+                        uploaded_parts.append(up_info)
+                    if req.storage_chat_id:
+                        await archive_to_storage_channel(req.storage_chat_id, uploaded_parts, detected_title or req.title or "Video", req.source_url or "")
                 if req.cache_sync_url and req.source_url:
                     await sync_archive_cache(req.cache_sync_url, req.source_url, detected_title or req.title or "Video", uploaded_parts)
             logger.info(f"Successfully uploaded {downloaded_file} to {req.chat_id}")
