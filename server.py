@@ -103,6 +103,116 @@ def write_yt_cookiefile(raw_cookie: Optional[str], out_dir: str) -> Optional[str
         f.write("\n".join(lines) + "\n")
     return cookie_path
 
+def resolve_ig_via_treg(url: str, treg_token: Optional[str]) -> Optional[dict]:
+    token = (treg_token or os.environ.get("TREG_API_KEY", "") or "").strip()
+    if not token:
+        return None
+    diag = []
+
+    def _extract_anyapi(item: dict, fallback_title: str = "Instagram Media"):
+        if not isinstance(item, dict):
+            return None
+        v = str(
+            item.get("videoUrl")
+            or item.get("video_url")
+            or ((item.get("videos") or [{}])[0].get("url") if isinstance(item.get("videos"), list) and item.get("videos") else "")
+            or ((item.get("videoVersions") or [{}])[0].get("url") if isinstance(item.get("videoVersions"), list) and item.get("videoVersions") else "")
+            or ((item.get("video_versions") or [{}])[0].get("url") if isinstance(item.get("video_versions"), list) and item.get("video_versions") else "")
+            or ""
+        ).strip()
+        cap = item.get("caption")
+        title_base = cap if isinstance(cap, str) else ((cap or {}).get("text") if isinstance(cap, dict) else "")
+        title = str(title_base or item.get("title") or item.get("owner") or item.get("username") or fallback_title)[:60]
+        if v.startswith("http"):
+            return {"ok": True, "url": v, "title": title, "is_video": True}
+        img_raw = item.get("imageUrl") or item.get("image_url") or item.get("displayUrl") or item.get("display_url")
+        if not img_raw:
+            im = item.get("image")
+            img_raw = im if isinstance(im, str) else ((im or {}).get("url") if isinstance(im, dict) else "")
+        if not img_raw:
+            cands = ((item.get("image_versions2") or {}).get("candidates") or [])
+            if isinstance(cands, list) and cands and isinstance(cands[0], dict):
+                img_raw = cands[0].get("url")
+        img = str(img_raw or "").strip()
+        if img.startswith("http"):
+            return {"ok": True, "url": img, "title": title, "is_video": False}
+        return None
+
+    m_story = re.search(r"instagram\.com/stories/([A-Za-z0-9_.]+)(?:/(\d+))?", url, re.I)
+    if m_story and m_story.group(1).lower() != "highlights":
+        story_user = m_story.group(1)
+        story_id = m_story.group(2)
+        try:
+            r = requests.post(
+                "https://treg.to/call/anyapi.instagram.stories_full:free",
+                headers={"X-Treg-Token": token, "Content-Type": "application/json"},
+                json={"username": story_user},
+                timeout=12,
+            )
+            if r.ok:
+                j = r.json() or {}
+                items = ((j.get("output") or {}).get("data") or {}).get("items") or (j.get("data") or {}).get("items") or []
+                if isinstance(items, list) and items:
+                    chosen = next(
+                        (it for it in items if str(it.get("id") or "").split("_")[0] == str(story_id) or str(it.get("pk") or "") == str(story_id)),
+                        items[0],
+                    ) if story_id else items[0]
+                    res = _extract_anyapi(chosen, "Instagram Story")
+                    if res:
+                        return res
+                diag.append("rw_treg_st:empty")
+            else:
+                diag.append(f"rw_treg_st:{r.status_code}({r.text[:60]})")
+        except Exception as e:
+            diag.append(f"rw_treg_st:{type(e).__name__}")
+        return {"ok": False, "diag": "|".join(diag)}
+
+    m_code = re.search(r"instagram\.com/(?:reel|reels|p|tv|post)/([A-Za-z0-9_-]+)", url, re.I)
+    shortcode = m_code.group(1) if m_code else None
+    is_post = bool(re.search(r"instagram\.com/p/", url, re.I))
+    canonical = f"https://www.instagram.com/{'p' if is_post else 'reel'}/{shortcode}/" if shortcode else url
+
+    try:
+        code_or_url = shortcode or canonical
+        r = requests.get(
+            "https://treg.to/call/tikhub.instagram-v2-fetch-post-info:free",
+            params={"code_or_url": code_or_url},
+            headers={"X-Treg-Token": token},
+            timeout=10,
+        )
+        if r.ok:
+            j = r.json() or {}
+            item = ((j.get("data") or {}).get("data")) or ((j.get("raw") or {}).get("data")) or ((j.get("output") or {}).get("data")) or {}
+            res = _extract_anyapi(item, "Instagram Reel")
+            if res:
+                return res
+            diag.append("rw_treg_tk:empty")
+        else:
+            diag.append(f"rw_treg_tk:{r.status_code}({r.text[:60]})")
+    except Exception as e:
+        diag.append(f"rw_treg_tk:{type(e).__name__}")
+
+    try:
+        r = requests.post(
+            "https://treg.to/call/anyapi.instagram.post.detail:free",
+            headers={"X-Treg-Token": token, "Content-Type": "application/json"},
+            json={"url": canonical},
+            timeout=12,
+        )
+        if r.ok:
+            j = r.json() or {}
+            item = ((j.get("output") or {}).get("data")) or ((j.get("data") or {}).get("data")) or (j.get("data") if isinstance(j.get("data"), dict) else {})
+            res = _extract_anyapi(item, "Instagram Reel")
+            if res:
+                return res
+            diag.append("rw_treg_aa:empty")
+        else:
+            diag.append(f"rw_treg_aa:{r.status_code}({r.text[:60]})")
+    except Exception as e:
+        diag.append(f"rw_treg_aa:{type(e).__name__}")
+
+    return {"ok": False, "diag": "|".join(diag)}
+
 def resolve_ig_via_api(url: str, raw_cookie: Optional[str]) -> Optional[dict]:
     cookie_str = (raw_cookie or os.environ.get("IG_COOKIE", "") or "").strip()
     csrf = "missing"
@@ -194,6 +304,7 @@ def resolve_ig_via_api(url: str, raw_cookie: Optional[str]) -> Optional[dict]:
 class ResolveRequest(BaseModel):
     url: str
     ig_cookie: Optional[str] = None
+    treg_token: Optional[str] = None
     yt_cookie: Optional[str] = None
     yt_cookie_backup: Optional[str] = None
     audio_only: Optional[bool] = False
@@ -797,11 +908,16 @@ async def resolve_media(
     def _extract():
         api_diag = ""
         if "instagram.com" in req.url.lower():
+            treg_res = resolve_ig_via_treg(req.url, req.treg_token)
+            if treg_res and treg_res.get("ok") and treg_res.get("url"):
+                return treg_res
+            if treg_res and treg_res.get("diag"):
+                api_diag = treg_res["diag"]
             api_res = resolve_ig_via_api(req.url, req.ig_cookie)
             if api_res and api_res.get("ok") and api_res.get("url"):
                 return api_res
             if api_res and api_res.get("diag"):
-                api_diag = api_res["diag"]
+                api_diag = f"{api_diag} | {api_res['diag']}" if api_diag else api_res["diag"]
         with tempfile.TemporaryDirectory() as tmpdir:
             ydl_opts = {
                 "quiet": True,
